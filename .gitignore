@@ -1,0 +1,8 @@
+dist
+node_modules
+.DS_Store
+.tooling/node/*.tar.xz
+.tooling/node/node-v24.14.1-darwin-arm64
+*.tsbuildinfo
+vite.config.js
+vite.config.d.ts
