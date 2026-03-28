@@ -14,12 +14,18 @@ export type SourceClaim = {
 export type DrugRecord = {
   id: string;
   name: string;
+  brandName: string;
   sponsor: string;
   indication: string;
   mechanism: string;
   modality: string;
   therapeuticArea: string;
   stage: TrialStage;
+  administration: string;
+  dosageInformation: string;
+  strength: string;
+  formulationType: string;
+  sideEffects: string[];
   designations: string[];
   biomarker: boolean;
   safetySignal: "low" | "moderate" | "high";
@@ -41,12 +47,18 @@ export const drugRecords: DrugRecord[] = [
   {
     id: "wal-101",
     name: "Immunavax",
+    brandName: "Immunavax",
     sponsor: "Northlake Bio",
     indication: "Metastatic melanoma",
     mechanism: "Personalized neoantigen vaccine with PD-1 combination",
     modality: "mRNA vaccine",
     therapeuticArea: "Oncology",
     stage: "Phase 2",
+    administration: "Intramuscular injection in combination regimen",
+    dosageInformation: "Prime-boost schedule every 3 weeks alongside pembrolizumab",
+    strength: "0.5 mg personalized mRNA per dose",
+    formulationType: "Injectable lipid nanoparticle suspension",
+    sideEffects: ["Injection-site pain", "Fatigue", "Low-grade fever"],
     designations: ["Fast Track", "Orphan"],
     biomarker: true,
     safetySignal: "low",
@@ -97,12 +109,18 @@ export const drugRecords: DrugRecord[] = [
   {
     id: "wal-204",
     name: "Cardiovex",
+    brandName: "Cardiovex",
     sponsor: "Helix Forge Therapeutics",
     indication: "Heart failure with preserved ejection fraction",
     mechanism: "Selective fibrosis pathway inhibitor",
     modality: "small molecule",
     therapeuticArea: "Cardiometabolic",
     stage: "Phase 3",
+    administration: "Oral",
+    dosageInformation: "One tablet twice daily with protocol-defined liver monitoring",
+    strength: "50 mg tablet",
+    formulationType: "Film-coated tablet",
+    sideEffects: ["Dizziness", "Nausea", "Transient liver enzyme elevation"],
     designations: ["Breakthrough Therapy"],
     biomarker: false,
     safetySignal: "moderate",
@@ -163,12 +181,18 @@ export const drugRecords: DrugRecord[] = [
   {
     id: "wal-318",
     name: "Neuroquel",
+    brandName: "Neuroquel",
     sponsor: "Aster Peak Neuroscience",
     indication: "Early Alzheimer disease",
     mechanism: "Synaptic resilience enhancer targeting microglial signaling",
     modality: "biologic",
     therapeuticArea: "Neurology",
     stage: "Phase 1",
+    administration: "Intravenous infusion",
+    dosageInformation: "Escalating infusion every 4 weeks in monitored clinic setting",
+    strength: "120 mg/10 mL vial",
+    formulationType: "Sterile IV infusion concentrate",
+    sideEffects: ["Infusion reaction", "Headache", "Transient inflammatory event"],
     designations: ["Fast Track"],
     biomarker: true,
     safetySignal: "moderate",

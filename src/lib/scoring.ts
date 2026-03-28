@@ -1,9 +1,13 @@
 import type { DrugRecord, TrialStage } from "../data/mockData";
 
+export type StageStatus = "completed" | "estimated";
+
 export type StageScore = {
   stage: TrialStage;
-  probability: number;
-  confidenceInterval: [number, number];
+  status: StageStatus;
+  probability: number | null;
+  confidenceInterval: [number, number] | null;
+  rationale: string;
 };
 
 export type DriverInsight = {
@@ -11,6 +15,8 @@ export type DriverInsight = {
   effect: "positive" | "negative";
   detail: string;
 };
+
+const orderedStages: TrialStage[] = ["Phase 1", "Phase 2", "Phase 3", "Approval", "Launch"];
 
 const stageOffsets: Record<TrialStage, number> = {
   "Phase 1": 0.08,
@@ -20,11 +26,82 @@ const stageOffsets: Record<TrialStage, number> = {
   Launch: 0.36
 };
 
+const stageProgressBoosts: Record<TrialStage, number> = {
+  "Phase 1": 0.03,
+  "Phase 2": 0.11,
+  "Phase 3": 0.18,
+  Approval: 0.25,
+  Launch: 0.32
+};
+
 const clamp = (value: number, min = 0.05, max = 0.95) => Math.min(max, Math.max(min, value));
 
 const sigmoid = (value: number) => 1 / (1 + Math.exp(-value));
 
+function normalizeCurrentStage(stage: string): TrialStage | null {
+  return orderedStages.find((candidate) => candidate === stage) ?? null;
+}
+
+function buildRationale(record: DrugRecord, targetStage: TrialStage, distance: number) {
+  const notes: string[] = [];
+
+  if (record.biomarker) {
+    notes.push("biomarker-guided enrollment improves signal quality");
+  } else {
+    notes.push("lack of biomarker enrichment leaves more response uncertainty");
+  }
+
+  if (record.designations.length > 0) {
+    notes.push(`${record.designations.join(" and ")} designation${record.designations.length > 1 ? "s" : ""} can accelerate regulatory interactions`);
+  }
+
+  if (record.priorSignal >= 0.7) {
+    notes.push("prior data already show a strong efficacy signal");
+  } else if (record.priorSignal < 0.5) {
+    notes.push("prior efficacy evidence is still mixed");
+  }
+
+  if (record.endpointStrength >= 0.7) {
+    notes.push("endpoint quality is stronger than average");
+  } else if (record.endpointStrength < 0.55) {
+    notes.push("endpoint quality is still fairly soft");
+  }
+
+  if (record.sponsorSuccessRate >= 0.55) {
+    notes.push("the sponsor has a solid execution track record");
+  } else if (record.sponsorSuccessRate < 0.4) {
+    notes.push("the sponsor has a mixed execution track record");
+  }
+
+  if (record.safetySignal === "high") {
+    notes.push("serious safety findings add material execution risk");
+  } else if (record.safetySignal === "moderate") {
+    notes.push("ongoing safety monitoring could slow progression");
+  }
+
+  if (record.sampleSize < 100) {
+    notes.push("the evidence base is still small");
+  } else if (record.sampleSize >= 300) {
+    notes.push("the dataset is large enough to reduce some uncertainty");
+  }
+
+  if (distance > 0) {
+    notes.push(
+      distance === 1
+        ? `the program still needs to clear one more step before ${targetStage}`
+        : `the program still needs to clear ${distance} more steps before ${targetStage}`
+    );
+  } else {
+    notes.push(`this forecast focuses on clearing the current ${targetStage} hurdle`);
+  }
+
+  return `${notes.slice(0, 3).join("; ")}.`;
+}
+
 export function buildPredictionTimeline(record: DrugRecord): StageScore[] {
+  const currentStage = normalizeCurrentStage(record.stage);
+  const currentStageIndex = currentStage ? orderedStages.indexOf(currentStage) : -1;
+
   const safetyPenalty = record.safetySignal === "high" ? -0.24 : record.safetySignal === "moderate" ? -0.12 : 0.04;
   const designationBoost = Math.min(record.designations.length * 0.04, 0.12);
   const biomarkerBoost = record.biomarker ? 0.06 : -0.03;
@@ -38,18 +115,50 @@ export function buildPredictionTimeline(record: DrugRecord): StageScore[] {
     biomarkerBoost +
     safetyPenalty;
 
-  return (["Phase 1", "Phase 2", "Phase 3", "Approval", "Launch"] as TrialStage[]).map((stage) => {
-    const stageValue = sigmoid(baseSignal - stageOffsets[stage]);
-    const margin = stage === "Launch" ? 0.13 : 0.1;
-    const probability = clamp(stageValue);
+  return orderedStages.map((stage) => {
+    const targetStageIndex = orderedStages.indexOf(stage);
+
+    if (currentStage && currentStageIndex > targetStageIndex) {
+      return {
+        stage,
+        status: "completed",
+        probability: null,
+        confidenceInterval: null,
+        rationale: `${stage} is already behind the program, because ${record.name} is currently in ${currentStage}.`
+      };
+    }
+
+    if (currentStage === "Launch" && stage === "Launch") {
+      return {
+        stage,
+        status: "completed",
+        probability: null,
+        confidenceInterval: null,
+        rationale: `${record.name} is already launched, so Walter marks launch as completed instead of forecasting it.`
+      };
+    }
+
+    const distance = currentStageIndex >= 0 ? Math.max(targetStageIndex - currentStageIndex, 0) : targetStageIndex;
+    const progressBoost = currentStage ? stageProgressBoosts[currentStage] : 0;
+    const distancePenalty = distance * 0.18;
+    const finalStagePenalty = stage === "Approval" ? 0.03 : stage === "Launch" ? 0.08 : 0;
+
+    const probability = clamp(sigmoid(baseSignal + progressBoost - stageOffsets[stage] - distancePenalty - finalStagePenalty));
+    const margin = clamp(
+      0.08 + distance * 0.03 + (record.sampleSize < 100 ? 0.03 : 0) + (record.safetySignal !== "low" ? 0.02 : 0),
+      0.06,
+      0.22
+    );
 
     return {
       stage,
+      status: "estimated",
       probability,
       confidenceInterval: [
         clamp(probability - margin, 0.01, 0.99),
         clamp(probability + margin, 0.01, 0.99)
-      ]
+      ],
+      rationale: buildRationale(record, stage, distance)
     };
   });
 }

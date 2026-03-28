@@ -24,12 +24,18 @@ export default defineSchema({
     slug: v.string(),
     query: v.string(),
     name: v.string(),
+    brandName: v.string(),
     sponsor: v.string(),
     indication: v.string(),
     mechanism: v.string(),
     modality: v.string(),
     therapeuticArea: v.string(),
     stage: v.string(),
+    administration: v.string(),
+    dosageInformation: v.string(),
+    strength: v.string(),
+    formulationType: v.string(),
+    sideEffects: v.array(v.string()),
     designations: v.array(v.string()),
     biomarker: v.boolean(),
     safetySignal: v.string(),
@@ -60,6 +66,8 @@ export default defineSchema({
     startedAt: v.union(v.string(), v.null()),
     finishedAt: v.union(v.string(), v.null()),
     error: v.union(v.string(), v.null()),
+    citationUrl: v.optional(v.union(v.string(), v.null())),
+    citationLabel: v.optional(v.union(v.string(), v.null())),
     createdAt: v.number()
   })
     .index("by_createdAt", ["createdAt"])

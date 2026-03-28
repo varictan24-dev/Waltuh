@@ -5,6 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { ConvexHttpClient } from "convex/browser";
 import { BrowserProfile, RunStatus, TinyFish } from "@tiny-fish/sdk";
+import { GoogleGenAI } from "@google/genai";
 import { api } from "../convex/_generated/api.js";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -18,6 +19,13 @@ const distDir = path.join(projectRoot, "dist");
 const port = Number(process.env.PORT ?? 8787);
 
 const commonDrugQueries = ["pembrolizumab", "semaglutide", "metformin"];
+const defaultGeminiLiveModel = "gemini-2.5-flash-native-audio-preview-09-2025";
+const deprecatedGeminiLiveModel = "gemini-live-2.5-flash-preview";
+const geminiLiveModel = (process.env.GEMINI_LIVE_MODEL ?? defaultGeminiLiveModel) === deprecatedGeminiLiveModel
+  ? defaultGeminiLiveModel
+  : process.env.GEMINI_LIVE_MODEL ?? defaultGeminiLiveModel;
+const geminiTtsModel = process.env.GEMINI_TTS_MODEL ?? "gemini-2.5-flash-preview-tts";
+const geminiVoice = process.env.GEMINI_VOICE ?? "Kore";
 
 const sourceConfigs = [
   {
@@ -49,6 +57,35 @@ function getTinyFishClient() {
 function getConvexClient() {
   const url = process.env.CONVEX_URL ?? process.env.VITE_CONVEX_URL;
   return url ? new ConvexHttpClient(url) : null;
+}
+
+function getGeminiClient(apiVersion = "v1alpha") {
+  const apiKey = process.env.GEMINI_API_KEY;
+  return apiKey ? new GoogleGenAI({ apiKey, httpOptions: { apiVersion } }) : null;
+}
+
+function pcmToWav(base64Audio, sampleRate = 24000, channels = 1, bitsPerSample = 16) {
+  const pcmBuffer = Buffer.from(base64Audio, "base64");
+  const byteRate = sampleRate * channels * (bitsPerSample / 8);
+  const blockAlign = channels * (bitsPerSample / 8);
+  const wavBuffer = Buffer.alloc(44 + pcmBuffer.length);
+
+  wavBuffer.write("RIFF", 0);
+  wavBuffer.writeUInt32LE(36 + pcmBuffer.length, 4);
+  wavBuffer.write("WAVE", 8);
+  wavBuffer.write("fmt ", 12);
+  wavBuffer.writeUInt32LE(16, 16);
+  wavBuffer.writeUInt16LE(1, 20);
+  wavBuffer.writeUInt16LE(channels, 22);
+  wavBuffer.writeUInt32LE(sampleRate, 24);
+  wavBuffer.writeUInt32LE(byteRate, 28);
+  wavBuffer.writeUInt16LE(blockAlign, 32);
+  wavBuffer.writeUInt16LE(bitsPerSample, 34);
+  wavBuffer.write("data", 36);
+  wavBuffer.writeUInt32LE(pcmBuffer.length, 40);
+  pcmBuffer.copy(wavBuffer, 44);
+
+  return wavBuffer;
 }
 
 function slugify(value) {
@@ -130,12 +167,18 @@ function buildGoal(query, sourceLabel) {
     JSON.stringify({
       program: {
         name: "string",
+        brandName: "string or null",
         sponsor: "string or null",
         indication: "string or null",
         mechanism: "string or null",
         modality: "string or null",
         therapeuticArea: "string or null",
         stage: "Phase 1 | Phase 2 | Phase 3 | Approval | Launch | Unknown",
+        administration: "string or null",
+        dosageInformation: "string or null",
+        strength: "string or null",
+        formulationType: "string or null",
+        sideEffects: ["string"],
         designations: ["string"],
         biomarker: true,
         safetySignal: "low | moderate | high | null",
@@ -173,6 +216,102 @@ function buildGoal(query, sourceLabel) {
   ].join("\n");
 }
 
+const knownProfiles = [
+  {
+    aliases: ["alogliptin plus metformin", "alogliptin metformin", "kazano", "am7d"],
+    brandName: "Kazano",
+    administration: "Oral tablets taken with meals",
+    dosageInformation: "Typically dosed twice daily with food using the matched alogliptin and metformin tablet strength.",
+    strength: "12.5 mg/500 mg or 12.5 mg/1000 mg tablets",
+    formulationType: "Film-coated combination tablet",
+    sideEffects: ["Diarrhea", "Nausea", "Upper respiratory tract infection", "Headache"]
+  },
+  {
+    aliases: ["oral semaglutide", "rybelsus", "oasis"],
+    brandName: "Rybelsus",
+    administration: "Oral tablet",
+    dosageInformation: "Usually started at 3 mg once daily, then escalated to 7 mg or 14 mg once daily; obesity-study programs may evaluate higher oral doses.",
+    strength: "3 mg, 7 mg, and 14 mg tablets; late-stage obesity studies have evaluated 25 mg and 50 mg oral doses",
+    formulationType: "Oral tablet",
+    sideEffects: ["Nausea", "Vomiting", "Diarrhea", "Abdominal pain"]
+  },
+  {
+    aliases: ["semaglutide", "wegovy", "ozempic", "step"],
+    brandName: "Wegovy",
+    administration: "Subcutaneous injection once weekly",
+    dosageInformation: "Dose-escalated weekly regimen that typically advances to a 2.4 mg maintenance dose for chronic weight management.",
+    strength: "Single-dose pens delivering 0.25 mg, 0.5 mg, 1 mg, 1.7 mg, or 2.4 mg",
+    formulationType: "Prefilled single-dose injection pen",
+    sideEffects: ["Nausea", "Vomiting", "Diarrhea", "Constipation"]
+  },
+  {
+    aliases: ["pembrolizumab", "keytruda", "keynote", "pd-1 inhibitor", "pd 1 inhibitor", "pd-1 antagonist", "pd 1 antagonist"],
+    brandName: "Keytruda",
+    administration: "Intravenous infusion",
+    dosageInformation: "Common adult schedules are 200 mg every 3 weeks or 400 mg every 6 weeks, depending on indication and regimen.",
+    strength: "100 mg/4 mL (25 mg/mL)",
+    formulationType: "Single-dose vial for IV infusion",
+    sideEffects: ["Fatigue", "Rash", "Diarrhea", "Immune-mediated hepatitis"]
+  },
+  {
+    aliases: ["metformin", "glucophage", "biguanide", "ampk activator"],
+    brandName: "Glucophage",
+    administration: "Oral tablet taken with meals",
+    dosageInformation: "Usually started at 500 mg once or twice daily and titrated as tolerated; extended-release forms are often dosed once daily.",
+    strength: "500 mg, 850 mg, and 1000 mg tablets",
+    formulationType: "Immediate-release or extended-release tablet",
+    sideEffects: ["Diarrhea", "Nausea", "Abdominal discomfort", "Metallic taste"]
+  }
+];
+
+const missingProfilePattern = /(not available|not yet resolved|unknown|null|n\/a)/i;
+
+function normalizeProfileText(value) {
+  return String(value ?? "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+}
+
+function isMissingProfileValue(value) {
+  const normalized = normalizeProfileText(value);
+  return !normalized || missingProfilePattern.test(normalized);
+}
+
+function areMissingSideEffects(values) {
+  return !Array.isArray(values) || values.length === 0 || values.every((value) => isMissingProfileValue(value));
+}
+
+function findKnownProfile(record) {
+  const haystack = normalizeProfileText(
+    [
+      record.query,
+      record.name,
+      record.slug,
+      record.mechanism,
+      record.indication,
+      record.sponsor,
+      ...(record.relationships ?? []).flatMap((relationship) => [relationship.from, relationship.to, relationship.relation])
+    ].join(" ")
+  );
+
+  return knownProfiles.find((profile) =>
+    profile.aliases.some((alias) => haystack.includes(normalizeProfileText(alias)))
+  );
+}
+
+function applyKnownProfile(record) {
+  const enrichment = findKnownProfile(record);
+  if (!enrichment) return record;
+
+  return {
+    ...record,
+    brandName: isMissingProfileValue(record.brandName) ? enrichment.brandName : record.brandName,
+    administration: isMissingProfileValue(record.administration) ? enrichment.administration : record.administration,
+    dosageInformation: isMissingProfileValue(record.dosageInformation) ? enrichment.dosageInformation : record.dosageInformation,
+    strength: isMissingProfileValue(record.strength) ? enrichment.strength : record.strength,
+    formulationType: isMissingProfileValue(record.formulationType) ? enrichment.formulationType : record.formulationType,
+    sideEffects: areMissingSideEffects(record.sideEffects) ? enrichment.sideEffects : record.sideEffects
+  };
+}
+
 function normalizeClaim(claim, fallbackSourceType) {
   const field = coerceString(claim?.field, "regulatory");
   const stance = coerceString(claim?.stance, "neutral");
@@ -204,25 +343,61 @@ function chooseValue(values, fallback = "") {
   return values.find((value) => typeof value === "string" && value.trim()) ?? fallback;
 }
 
+function getPrimaryRunCitation(result, sourceId, query) {
+  const claims = toArray(result?.claims)
+    .map((claim) => normalizeClaim(claim, "Database"))
+    .filter((claim) => claim.url);
+
+  if (claims.length > 0) {
+    const sorted = claims.sort((left, right) => {
+      const dateDiff = new Date(right.timestamp).getTime() - new Date(left.timestamp).getTime();
+      if (dateDiff !== 0) return dateDiff;
+      return right.evidenceLevel - left.evidenceLevel;
+    });
+    const selected = sorted[0];
+    return {
+      citationUrl: selected.url,
+      citationLabel: `${selected.source} citation`
+    };
+  }
+
+  return {
+    citationUrl: buildSourceUrl(sourceId, query),
+    citationLabel: null
+  };
+}
+
 function mergeProgramParts(query, parts) {
   const names = parts.map((part) => coerceString(part?.name)).filter(Boolean);
+  const brandName = chooseValue(parts.map((part) => coerceString(part?.brandName)), names[0] || query);
   const sponsor = chooseValue(parts.map((part) => coerceString(part?.sponsor)));
   const indication = chooseValue(parts.map((part) => coerceString(part?.indication)), query);
   const mechanism = chooseValue(parts.map((part) => coerceString(part?.mechanism)));
   const modality = chooseValue(parts.map((part) => coerceString(part?.modality)));
   const therapeuticArea = chooseValue(parts.map((part) => coerceString(part?.therapeuticArea)));
   const stage = normalizeStage(chooseValue(parts.map((part) => coerceString(part?.stage)), "Unknown"));
+  const administration = chooseValue(parts.map((part) => coerceString(part?.administration)), "Administration not yet resolved");
+  const dosageInformation = chooseValue(parts.map((part) => coerceString(part?.dosageInformation)), "Dosage information not yet resolved");
+  const strength = chooseValue(parts.map((part) => coerceString(part?.strength)), "Strength not yet resolved");
+  const formulationType = chooseValue(parts.map((part) => coerceString(part?.formulationType)), "Formulation not yet resolved");
+  const sideEffects = [...new Set(parts.flatMap((part) => toArray(part?.sideEffects).filter(Boolean)))];
   const designations = [...new Set(parts.flatMap((part) => toArray(part?.designations).filter(Boolean)))];
   const biomarker = parts.some((part) => part?.biomarker === true);
 
   return {
     name: names[0] || query,
+    brandName,
     sponsor,
     indication,
     mechanism,
     modality: modality || inferModality(mechanism, query),
     therapeuticArea: therapeuticArea || inferTherapeuticArea(indication, mechanism),
     stage,
+    administration,
+    dosageInformation,
+    strength,
+    formulationType,
+    sideEffects,
     designations,
     biomarker,
     noveltyScore: clamp(
@@ -284,15 +459,22 @@ function buildLiveRecord(query, sourceResults) {
     });
   }
 
-  return {
+  return applyKnownProfile({
+    query,
     slug: slugify(mergedProgram.name || query) || slugify(query) || "drug",
     name: mergedProgram.name,
+    brandName: mergedProgram.brandName || mergedProgram.name,
     sponsor: mergedProgram.sponsor || "Unknown sponsor",
     indication: mergedProgram.indication || query,
     mechanism: mergedProgram.mechanism || "Mechanism not yet resolved from live sources",
     modality: mergedProgram.modality,
     therapeuticArea: mergedProgram.therapeuticArea,
     stage: mergedProgram.stage === "Unknown" ? "Phase 1" : mergedProgram.stage,
+    administration: mergedProgram.administration,
+    dosageInformation: mergedProgram.dosageInformation,
+    strength: mergedProgram.strength,
+    formulationType: mergedProgram.formulationType,
+    sideEffects: mergedProgram.sideEffects.length > 0 ? mergedProgram.sideEffects : ["Side effects not yet resolved from live sources"],
     designations: mergedProgram.designations,
     biomarker: mergedProgram.biomarker || claims.some((claim) => claim.field === "biomarker"),
     safetySignal: inferSafetySignal(claims),
@@ -307,7 +489,7 @@ function buildLiveRecord(query, sourceResults) {
     priorSignal: clamp(mergedProgram.priorSignal + supporting * 0.03 - conflicting * 0.04, 0.2, 0.95),
     relationships,
     claims
-  };
+  });
 }
 
 async function persistSyncResult(query, generatedAt, record, runs) {
@@ -329,7 +511,9 @@ async function persistSyncResult(query, generatedAt, record, runs) {
       steps: run.steps,
       startedAt: run.startedAt,
       finishedAt: run.finishedAt,
-      error: run.error
+      error: run.error,
+      citationUrl: run.citationUrl ?? null,
+      citationLabel: run.citationLabel ?? null
     }))
   });
 }
@@ -341,6 +525,7 @@ async function runSource(client, query, source) {
       goal: buildGoal(query, source.label),
       browser_profile: BrowserProfile.STEALTH
     });
+    const citation = getPrimaryRunCitation(response.result, source.id, query);
 
     return {
       sourceId: source.id,
@@ -352,6 +537,8 @@ async function runSource(client, query, source) {
       startedAt: response.started_at,
       finishedAt: response.finished_at,
       error: response.error?.message ?? null,
+      citationUrl: citation.citationUrl,
+      citationLabel: citation.citationLabel,
       result: response.result ?? null
     };
   } catch (error) {
@@ -365,6 +552,8 @@ async function runSource(client, query, source) {
       startedAt: null,
       finishedAt: null,
       error: error instanceof Error ? error.message : "Unknown TinyFish error",
+      citationUrl: buildSourceUrl(source.id, query),
+      citationLabel: null,
       result: null
     };
   }
@@ -410,12 +599,16 @@ app.get("/api/health", (_req, res) => {
     ok: true,
     tinyfishConfigured: Boolean(process.env.TINYFISH_API_KEY),
     convexConfigured: Boolean(process.env.CONVEX_URL ?? process.env.VITE_CONVEX_URL),
+    geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
+    geminiLiveModel,
+    geminiTtsModel,
+    geminiVoice,
     cliInstalled: true,
     commonDrugQueries,
     sources: sourceConfigs.map((source) => ({
       id: source.id,
       label: source.label,
-      url: buildSourceUrl(source.id, source.label)
+      url: buildSourceUrl(source.id, commonDrugQueries[0])
     }))
   });
 });
@@ -434,6 +627,105 @@ app.post("/api/live-sync", async (req, res) => {
   }
 
   res.json(result.payload);
+});
+
+app.post("/api/gemini-live/token", async (_req, res) => {
+  const gemini = getGeminiClient("v1alpha");
+  if (!gemini) {
+    res.status(503).json({ error: "Walter is not configured. Set GEMINI_API_KEY in the server environment." });
+    return;
+  }
+
+  try {
+    const now = Date.now();
+    const token = await gemini.authTokens.create({
+      config: {
+        uses: 1,
+        expireTime: new Date(now + 30 * 60 * 1000).toISOString(),
+        newSessionExpireTime: new Date(now + 5 * 60 * 1000).toISOString(),
+        httpOptions: { apiVersion: "v1alpha" },
+        liveConnectConstraints: {
+          model: geminiLiveModel,
+          config: {
+            responseModalities: ["AUDIO"],
+            temperature: 0.4,
+            maxOutputTokens: 512,
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: {
+                  voiceName: geminiVoice
+                }
+              }
+            },
+            inputAudioTranscription: {},
+            outputAudioTranscription: {},
+            sessionResumption: {}
+          }
+        }
+      }
+    });
+
+    if (!token?.name) {
+      throw new Error("Gemini did not return an ephemeral token.");
+    }
+
+    res.json({
+      token: token.name,
+      model: geminiLiveModel,
+      voice: geminiVoice,
+      expiresAt: token.expireTime ?? new Date(now + 30 * 60 * 1000).toISOString(),
+      newSessionExpiresAt: token.newSessionExpireTime ?? new Date(now + 5 * 60 * 1000).toISOString()
+    });
+  } catch (error) {
+    res.status(502).json({
+      error: error instanceof Error ? error.message : "Walter token request failed."
+    });
+  }
+});
+
+app.post("/api/gemini-audio-summary", async (req, res) => {
+  const text = coerceString(req.body?.text);
+  if (!text) {
+    res.status(400).json({ error: "Summary text is required for Gemini audio generation." });
+    return;
+  }
+
+  const gemini = getGeminiClient("v1beta");
+  if (!gemini) {
+    res.status(503).json({ error: "Gemini audio is not configured. Set GEMINI_API_KEY in the server environment." });
+    return;
+  }
+
+  try {
+    const response = await gemini.models.generateContent({
+      model: geminiTtsModel,
+      contents: [{ parts: [{ text }] }],
+      config: {
+        responseModalities: ["AUDIO"],
+        speechConfig: {
+          voiceConfig: {
+            prebuiltVoiceConfig: {
+              voiceName: geminiVoice
+            }
+          }
+        }
+      }
+    });
+
+    const audioBase64 = response.data;
+    if (!audioBase64) {
+      throw new Error("Gemini audio generation did not return audio data.");
+    }
+
+    const wavBuffer = pcmToWav(audioBase64);
+    res.setHeader("Content-Type", "audio/wav");
+    res.setHeader("Cache-Control", "no-store");
+    res.send(wavBuffer);
+  } catch (error) {
+    res.status(502).json({
+      error: error instanceof Error ? error.message : "Gemini audio generation failed."
+    });
+  }
 });
 
 app.post("/api/seed-common-drugs", async (_req, res) => {
